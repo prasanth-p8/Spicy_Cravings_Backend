@@ -6,6 +6,12 @@ const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const cors = require("cors");
 
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  console.log("JWT_SECRET environment variable is not set");
+  process.exit(1);
+}
+
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -36,14 +42,21 @@ initializeDBAndServer();
 //register user api
 app.post("/register", async (req, res) => {
   const { username, firstname, lastname, email, password, gender } = req.body;
-  const selectUserQuery = `select * from user where username = '${username}'`;
-  const dbUser = await db.get(selectUserQuery);
+  const selectUserQuery = `select * from user where username = ?`;
+  const dbUser = await db.get(selectUserQuery, [username]);
   if (dbUser === undefined) {
     const hashedPassword = await bcrypt.hash(password, 10);
     const createUserQuery = `insert into 
     user(username, firstname, lastname, password, email, gender)
-    values ('${username}','${firstname}','${lastname}','${hashedPassword}','${email}','${gender}')`;
-    const dbResponse = await db.run(createUserQuery);
+    values (?, ?, ?, ?, ?, ?)`;
+    const dbResponse = await db.run(createUserQuery, [
+      username,
+      firstname,
+      lastname,
+      hashedPassword,
+      email,
+      gender,
+    ]);
     res.send(`last created id: ${dbResponse.lastID}`);
   } else {
     res.status(400);
@@ -54,15 +67,15 @@ app.post("/register", async (req, res) => {
 //login user api
 app.post("/login", async (req, res) => {
   const { username, password } = req.body;
-  const selectUserQuery = `select * from user where username = '${username}'`;
-  const dbUser = await db.get(selectUserQuery);
+  const selectUserQuery = `select * from user where username = ?`;
+  const dbUser = await db.get(selectUserQuery, [username]);
   if (dbUser !== undefined) {
     const isPasswordMatched = await bcrypt.compare(password, dbUser.password);
     if (isPasswordMatched) {
       const payload = {
         username: username,
       };
-      const jwtToken = jwt.sign(payload, "spicycarvings_guna_key");
+      const jwtToken = jwt.sign(payload, JWT_SECRET);
       res.send({ jwtToken });
     } else {
       res.status(400);
@@ -84,7 +97,7 @@ const authenticationToken = (req, res, next) => {
   }
 
   if (jwtToken !== undefined) {
-    jwt.verify(jwtToken, "spicycarvings_guna_key", async (error, payload) => {
+    jwt.verify(jwtToken, JWT_SECRET, async (error, payload) => {
       if (error) {
         res.status(401);
         res.send("Invalid JWT Token");
@@ -102,10 +115,19 @@ const authenticationToken = (req, res, next) => {
 //home page api
 app.get("/", authenticationToken, async (req, res) => {
   const { username } = req;
-  const selectUserQuery = `select username, gender from user where username = '${username}'`;
-  const dbUser = await db.get(selectUserQuery);
+  const selectUserQuery = `select username, gender from user where username = ?`;
+  const dbUser = await db.get(selectUserQuery, [username]);
   res.send(dbUser);
 });
+
+const MENU_SORT_COLUMNS = [
+  "item_code",
+  "item_name",
+  "category",
+  "price",
+  "food_label",
+  "must_try",
+];
 
 //menu page api
 app.get("/menu", authenticationToken, async (req, res) => {
@@ -117,11 +139,15 @@ app.get("/menu", authenticationToken, async (req, res) => {
     order = "ASC",
   } = req.query;
 
+  // column and direction cannot be bound as parameters, so only allow known values
+  const sortColumn = MENU_SORT_COLUMNS.includes(order_by) ? order_by : "price";
+  const sortOrder = String(order).toUpperCase() === "DESC" ? "DESC" : "ASC";
+
   const selectUserQuery = `select * from menu  
                           WHERE item_name LIKE ?
                           AND (? = '' OR category = ?)
                           AND (? = '' OR food_label = ?)
-                          ORDER BY ${order_by} ${order}`;
+                          ORDER BY ${sortColumn} ${sortOrder}`;
   const dbUser = await db.all(selectUserQuery, [
     `%${search_item}%`,
     food_category,
@@ -135,8 +161,8 @@ app.get("/menu", authenticationToken, async (req, res) => {
 //profile page api
 app.get("/profile", authenticationToken, async (req, res) => {
   const { username } = req;
-  const selectUserQuery = `select * from user where username = '${username}'`;
-  const dbUser = await db.get(selectUserQuery);
+  const selectUserQuery = `select * from user where username = ?`;
+  const dbUser = await db.get(selectUserQuery, [username]);
   res.send(dbUser);
 });
 
