@@ -161,7 +161,7 @@ app.get("/menu", authenticationToken, async (req, res) => {
 //profile page api
 app.get("/profile", authenticationToken, async (req, res) => {
   const { username } = req;
-  const selectUserQuery = `select * from user where username = ?`;
+  const selectUserQuery = `select username, firstname, lastname, email, gender from user where username = ?`;
   const dbUser = await db.get(selectUserQuery, [username]);
   res.send(dbUser);
 });
