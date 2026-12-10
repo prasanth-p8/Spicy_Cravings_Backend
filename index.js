@@ -1,8 +1,7 @@
 const express = require("express");
 const path = require("path");
-const { open } = require("sqlite");
-const sqlite3 = require("sqlite3");
-const bcrypt = require("bcrypt");
+const { DatabaseSync } = require("node:sqlite");
+const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const cors = require("cors");
 
@@ -20,12 +19,24 @@ const dbPath = path.join(__dirname, "spicycravings.db");
 
 let db = null;
 
+// Node's built-in SQLite, wrapped in the promise-style get/all/run API the
+// routes use. Avoids compiled packages that fail to load on the host.
+const openDatabase = (filename) => {
+  const database = new DatabaseSync(filename);
+  const toParams = (params = []) => params.map((p) => (p === undefined ? null : p));
+  return {
+    get: async (sql, params) => database.prepare(sql).get(...toParams(params)),
+    all: async (sql, params) => database.prepare(sql).all(...toParams(params)),
+    run: async (sql, params) => {
+      const result = database.prepare(sql).run(...toParams(params));
+      return { lastID: Number(result.lastInsertRowid), changes: Number(result.changes) };
+    },
+  };
+};
+
 const initializeDBAndServer = async () => {
   try {
-    db = await open({
-      filename: dbPath,
-      driver: sqlite3.Database,
-    });
+    db = openDatabase(dbPath);
     const port = process.env.PORT || 3000;
     app.listen(port, () => {
       console.log(`Server Running at http://localhost:${port}/`);
