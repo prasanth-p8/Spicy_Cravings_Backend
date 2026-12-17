@@ -5,13 +5,15 @@
   "scripts": {
     "start": "node index.js",
     "test": "echo \"Error: no test specified\" && exit 1",
-    "dev": "nodemon --exec \"node --env-file=.env\" index.js"
+    "dev": "nodemon --exec \"node --env-file=.env\" index.js",
+    "db:copy-to-turso": "node --env-file=.env scripts/copy-to-turso.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.5",
     "express": "^4.19.2",

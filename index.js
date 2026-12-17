@@ -1,11 +1,10 @@
 const express = require("express");
-const path = require("path");
-const { DatabaseSync } = require("node:sqlite");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const cors = require("cors");
 const crypto = require("crypto");
 const { OAuth2Client } = require("google-auth-library");
+const { openDatabase, prepareSchema } = require("./db");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
@@ -24,43 +23,19 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-const dbPath = path.join(__dirname, "spicycravings.db");
-
+// Turso when TURSO_DATABASE_URL is set, the local spicycravings.db otherwise
+// (see db.js)
 let db = null;
-
-// Node's built-in SQLite, wrapped in the promise-style get/all/run API the
-// routes use. Avoids compiled packages that fail to load on the host.
-const openDatabase = (filename) => {
-  const database = new DatabaseSync(filename);
-  const toParams = (params = []) => params.map((p) => (p === undefined ? null : p));
-  return {
-    get: async (sql, params) => database.prepare(sql).get(...toParams(params)),
-    all: async (sql, params) => database.prepare(sql).all(...toParams(params)),
-    run: async (sql, params) => {
-      const result = database.prepare(sql).run(...toParams(params));
-      return { lastID: Number(result.lastInsertRowid), changes: Number(result.changes) };
-    },
-  };
-};
-
-// Adds columns newer code needs to databases created before it.
-const migrateDatabase = async () => {
-  const userColumns = await db.all(`pragma table_info(user)`);
-  if (!userColumns.some((column) => column.name === "google_id")) {
-    await db.run(`alter table user add column google_id text`);
-    await db.run(
-      `create unique index if not exists user_google_id on user(google_id)`
-    );
-  }
-  if (!userColumns.some((column) => column.name === "picture")) {
-    await db.run(`alter table user add column picture text`);
-  }
-};
 
 const initializeDBAndServer = async () => {
   try {
-    db = openDatabase(dbPath);
-    await migrateDatabase();
+    db = openDatabase();
+    await prepareSchema(db);
+    console.log(
+      db.kind === "turso"
+        ? "Using the Turso database"
+        : "Using the local spicycravings.db file"
+    );
     const port = process.env.PORT || 3000;
     app.listen(port, () => {
       console.log(`Server Running at http://localhost:${port}/`);
