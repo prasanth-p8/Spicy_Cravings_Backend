@@ -4,13 +4,13 @@
 const COUPONS = [
   {
     code: "WELCOME50",
-    title: "First order treat",
-    description: "Flat 50% off up to ₹200 on your first order",
+    title: "First coupon treat",
+    description: "Flat 50% off up to ₹200, once per account",
     type: "percent",
     value: 50,
     maxDiscount: 200,
     minOrder: 0,
-    firstOrderOnly: true,
+    oncePerUser: true,
   },
   {
     code: "BIGSAVE200",
@@ -20,7 +20,7 @@ const COUPONS = [
     value: 200,
     maxDiscount: null,
     minOrder: 1000,
-    firstOrderOnly: false,
+    oncePerUser: false,
   },
   {
     code: "BUDGET10",
@@ -30,7 +30,7 @@ const COUPONS = [
     value: 10,
     maxDiscount: null,
     minOrder: 399,
-    firstOrderOnly: false,
+    oncePerUser: false,
   },
 ];
 
@@ -51,9 +51,10 @@ const getDiscount = (coupon, itemTotal) => {
 };
 
 // why a coupon can't be used, or null when it can
-const getCouponProblem = (coupon, itemTotal, hasOrdered) => {
-  if (coupon.firstOrderOnly && hasOrdered) {
-    return "This coupon is only for your first order";
+// alreadyUsed: the user has an earlier order with this coupon
+const getCouponProblem = (coupon, itemTotal, alreadyUsed) => {
+  if (coupon.oncePerUser && alreadyUsed) {
+    return "You have already used this coupon";
   }
   if (itemTotal < coupon.minOrder) {
     return `Add ₹${coupon.minOrder - itemTotal} more to use this coupon`;
@@ -61,4 +62,31 @@ const getCouponProblem = (coupon, itemTotal, hasOrdered) => {
   return null;
 };
 
-module.exports = { COUPONS, findCoupon, getDiscount, getCouponProblem };
+// charges added to every order (rupees). Delivery is free when the item
+// total is above freeDeliveryAbove. Coupons apply to the item total only.
+const FEES = {
+  handlingFee: 20,
+  deliveryFee: 30,
+  freeDeliveryAbove: 149,
+};
+
+// the full bill for an item total and a coupon discount
+const getBill = (itemTotal, discount = 0) => {
+  const deliveryFee = itemTotal > FEES.freeDeliveryAbove ? 0 : FEES.deliveryFee;
+  return {
+    itemTotal,
+    discount,
+    handlingFee: FEES.handlingFee,
+    deliveryFee,
+    toPay: itemTotal - discount + FEES.handlingFee + deliveryFee,
+  };
+};
+
+module.exports = {
+  COUPONS,
+  FEES,
+  findCoupon,
+  getDiscount,
+  getCouponProblem,
+  getBill,
+};

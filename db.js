@@ -142,6 +142,8 @@ const prepareSchema = async (db) => {
     ["item_total", "int"],
     ["coupon_code", "varchar(30)"],
     ["discount", "int not null default 0"],
+    ["handling_fee", "int not null default 0"],
+    ["delivery_fee", "int not null default 0"],
   ];
   for (const [name, type] of orderColumnsToAdd) {
     if (!orderColumns.some((column) => column.name === name)) {

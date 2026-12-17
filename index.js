@@ -7,9 +7,11 @@ const { OAuth2Client } = require("google-auth-library");
 const { openDatabase, prepareSchema } = require("./db");
 const {
   COUPONS,
+  FEES,
   findCoupon,
   getDiscount,
   getCouponProblem,
+  getBill,
 } = require("./coupons");
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -311,24 +313,25 @@ app.get("/profile", authenticationToken, async (req, res) => {
 });
 
 //place order api
-// has this user placed an order before? (decides the first-order coupon)
-const hasPlacedOrder = async (username) => {
-  const row = await db.get(
-    `select 1 as found from order_history where username = ? limit 1`,
+// codes this user has already used, from their order history
+const getUsedCouponCodes = async (username) => {
+  const rows = await db.all(
+    `select distinct coupon_code from order_history
+     where username = ? and coupon_code is not null`,
     [username]
   );
-  return Boolean(row);
+  return new Set(rows.map((row) => row.coupon_code));
 };
 
 //coupons api: every coupon, and whether this user may still use it
 app.get("/coupons", authenticationToken, async (req, res) => {
   try {
-    const hasOrdered = await hasPlacedOrder(req.username);
+    const usedCodes = await getUsedCouponCodes(req.username);
     res.send(
       COUPONS.map((coupon) => ({
         ...coupon,
-        //the first-order coupon is gone once any order is placed
-        available: !(coupon.firstOrderOnly && hasOrdered),
+        //a once-per-user coupon is gone once an order has used it
+        available: !(coupon.oncePerUser && usedCodes.has(coupon.code)),
       }))
     );
   } catch (e) {
@@ -338,9 +341,15 @@ app.get("/coupons", authenticationToken, async (req, res) => {
   }
 });
 
+//fees api: handling and delivery charges, so the cart can show the bill
+app.get("/fees", (req, res) => {
+  res.send(FEES);
+});
+
 app.post("/cart", authenticationToken, async (req, res) => {
   const { username } = req;
-  const { cart_items, customer_location, coupon_code } = req.body;
+  const { cart_items, customer_location, coupon_code, expected_total } =
+    req.body;
 
   if (!Array.isArray(cart_items) || cart_items.length === 0) {
     res.status(400);
@@ -363,8 +372,8 @@ app.post("/cart", authenticationToken, async (req, res) => {
   const order_placed_dt = new Date().toISOString();
 
   const placeOrderQuery = `INSERT INTO order_history
-                          (username, items_in_cart, total_amount, cart, location, order_placed, item_total, coupon_code, discount) 
-                            VALUES(?,?,?,?,?,?,?,?,?)`;
+                          (username, items_in_cart, total_amount, cart, location, order_placed, item_total, coupon_code, discount, handling_fee, delivery_fee) 
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?)`;
 
   try {
     //the bill uses the menu's own prices, not prices sent by the browser
@@ -404,7 +413,7 @@ app.post("/cart", authenticationToken, async (req, res) => {
       const problem = getCouponProblem(
         coupon,
         itemTotal,
-        await hasPlacedOrder(username)
+        (await getUsedCouponCodes(username)).has(coupon.code)
       );
       if (problem) {
         res.status(400);
@@ -413,25 +422,43 @@ app.post("/cart", authenticationToken, async (req, res) => {
       }
       discount = getDiscount(coupon, itemTotal);
     }
-    const toPay = itemTotal - discount;
+    const bill = getBill(itemTotal, discount);
+
+    //the customer agreed to the amount they saw: if the server's bill is
+    //different (eg: a price changed), don't charge it without asking
+    if (
+      expected_total !== undefined &&
+      expected_total !== null &&
+      Number(expected_total) !== bill.toPay
+    ) {
+      res.status(409);
+      res.send(
+        `Your bill is now ₹${bill.toPay}. Please check it and place the order again.`
+      );
+      return;
+    }
 
     const dbResponse = await db.run(placeOrderQuery, [
       username,
       pricedItems.length,
-      toPay,
+      bill.toPay,
       JSON.stringify(pricedItems),
       customer_location,
       order_placed_dt,
       itemTotal,
       coupon ? coupon.code : null,
       discount,
+      bill.handlingFee,
+      bill.deliveryFee,
     ]);
     res.send({
       order_id: dbResponse.lastID,
       item_total: itemTotal,
       discount,
       coupon_code: coupon ? coupon.code : null,
-      total_amount: toPay,
+      handling_fee: bill.handlingFee,
+      delivery_fee: bill.deliveryFee,
+      total_amount: bill.toPay,
       message:
         "Thank you for ordering at Spicy Cravings! We hope you enjoy our delicious food and have a wonderful dining experience.",
     });
@@ -660,7 +687,7 @@ app.delete("/addresses/:id", authenticationToken, async (req, res) => {
 //order history api: orders placed by the logged-in user, newest first
 app.get("/order-history", authenticationToken, async (req, res) => {
   const { username } = req;
-  const selectOrdersQuery = `SELECT order_id, order_placed, items_in_cart, total_amount, cart, location, item_total, coupon_code, discount
+  const selectOrdersQuery = `SELECT order_id, order_placed, items_in_cart, total_amount, cart, location, item_total, coupon_code, discount, handling_fee, delivery_fee
                             FROM order_history
                             WHERE username = ?
                             ORDER BY order_id DESC`;
@@ -685,6 +712,8 @@ app.get("/order-history", authenticationToken, async (req, res) => {
             : order.item_total,
         coupon_code: order.coupon_code || null,
         discount: order.discount || 0,
+        handling_fee: order.handling_fee || 0,
+        delivery_fee: order.delivery_fee || 0,
         location: order.location,
         cart_items: cartItems,
       };
