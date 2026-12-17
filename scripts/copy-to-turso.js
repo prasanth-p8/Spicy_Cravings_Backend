@@ -13,7 +13,7 @@ const {
   prepareSchema,
 } = require("../db");
 
-const TABLES = ["user", "menu", "order_history"];
+const TABLES = ["user", "menu", "order_history", "address"];
 
 const main = async () => {
   const url = process.env.TURSO_DATABASE_URL;
@@ -41,6 +41,15 @@ const main = async () => {
   }
 
   for (const table of TABLES) {
+    // an older local file may not have every table yet
+    const exists = await local.get(
+      `select name from sqlite_master where type = 'table' and name = ?`,
+      [table]
+    );
+    if (!exists) {
+      console.log(`${table}: not in the local file, skipped`);
+      continue;
+    }
     const rows = await local.all(`select * from ${table}`);
     if (rows.length === 0) {
       console.log(`${table}: nothing to copy`);

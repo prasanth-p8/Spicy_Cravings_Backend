@@ -5,6 +5,12 @@ const cors = require("cors");
 const crypto = require("crypto");
 const { OAuth2Client } = require("google-auth-library");
 const { openDatabase, prepareSchema } = require("./db");
+const {
+  COUPONS,
+  findCoupon,
+  getDiscount,
+  getCouponProblem,
+} = require("./coupons");
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
@@ -244,6 +250,12 @@ app.get("/", authenticationToken, async (req, res) => {
   const { username } = req;
   const selectUserQuery = `select username, gender, picture from user where username = ?`;
   const dbUser = await db.get(selectUserQuery, [username]);
+  if (!dbUser) {
+    //the login is for an account that no longer exists
+    res.status(401);
+    res.send("Invalid JWT Token");
+    return;
+  }
   res.send(dbUser);
 });
 
@@ -290,37 +302,136 @@ app.get("/profile", authenticationToken, async (req, res) => {
   const { username } = req;
   const selectUserQuery = `select username, firstname, lastname, email, gender, picture from user where username = ?`;
   const dbUser = await db.get(selectUserQuery, [username]);
+  if (!dbUser) {
+    res.status(401);
+    res.send("Invalid JWT Token");
+    return;
+  }
   res.send(dbUser);
 });
 
 //place order api
+// has this user placed an order before? (decides the first-order coupon)
+const hasPlacedOrder = async (username) => {
+  const row = await db.get(
+    `select 1 as found from order_history where username = ? limit 1`,
+    [username]
+  );
+  return Boolean(row);
+};
+
+//coupons api: every coupon, and whether this user may still use it
+app.get("/coupons", authenticationToken, async (req, res) => {
+  try {
+    const hasOrdered = await hasPlacedOrder(req.username);
+    res.send(
+      COUPONS.map((coupon) => ({
+        ...coupon,
+        //the first-order coupon is gone once any order is placed
+        available: !(coupon.firstOrderOnly && hasOrdered),
+      }))
+    );
+  } catch (e) {
+    console.log(`Coupons error: ${e.message}`);
+    res.status(500);
+    res.send("Could not load coupons");
+  }
+});
+
 app.post("/cart", authenticationToken, async (req, res) => {
   const { username } = req;
-  const { items, total_price_amount, cart_items, customer_location } = req.body;
+  const { cart_items, customer_location, coupon_code } = req.body;
 
   if (!Array.isArray(cart_items) || cart_items.length === 0) {
     res.status(400);
     res.send("Cart is empty");
     return;
   }
+  const badQuantity = cart_items.some(
+    (item) =>
+      !item ||
+      !Number.isInteger(item.quantity) ||
+      item.quantity < 1 ||
+      item.quantity > 50
+  );
+  if (badQuantity) {
+    res.status(400);
+    res.send("Each dish needs a quantity from 1 to 50");
+    return;
+  }
 
   const order_placed_dt = new Date().toISOString();
 
   const placeOrderQuery = `INSERT INTO order_history
-                          (username, items_in_cart, total_amount, cart, location, order_placed) 
-                            VALUES(?,?,?,?,?,?)`;
+                          (username, items_in_cart, total_amount, cart, location, order_placed, item_total, coupon_code, discount) 
+                            VALUES(?,?,?,?,?,?,?,?,?)`;
 
   try {
+    //the bill uses the menu's own prices, not prices sent by the browser
+    const ids = cart_items.map((item) => Number(item.id));
+    const menuRows = await db.all(
+      `select item_code, price from menu where item_code in (${ids
+        .map(() => "?")
+        .join(", ")})`,
+      ids
+    );
+    const priceOf = new Map(
+      menuRows.map((row) => [Number(row.item_code), Number(row.price)])
+    );
+    if (ids.some((id) => !priceOf.has(id))) {
+      res.status(400);
+      res.send("Some dishes in your cart are no longer on the menu");
+      return;
+    }
+    const pricedItems = cart_items.map((item) => ({
+      ...item,
+      price: priceOf.get(Number(item.id)),
+    }));
+    const itemTotal = pricedItems.reduce(
+      (sum, item) => sum + item.price * item.quantity,
+      0
+    );
+
+    let coupon = null;
+    let discount = 0;
+    if (coupon_code) {
+      coupon = findCoupon(coupon_code);
+      if (!coupon) {
+        res.status(400);
+        res.send("This coupon code is not valid");
+        return;
+      }
+      const problem = getCouponProblem(
+        coupon,
+        itemTotal,
+        await hasPlacedOrder(username)
+      );
+      if (problem) {
+        res.status(400);
+        res.send(problem);
+        return;
+      }
+      discount = getDiscount(coupon, itemTotal);
+    }
+    const toPay = itemTotal - discount;
+
     const dbResponse = await db.run(placeOrderQuery, [
       username,
-      items,
-      total_price_amount,
-      JSON.stringify(cart_items),
+      pricedItems.length,
+      toPay,
+      JSON.stringify(pricedItems),
       customer_location,
       order_placed_dt,
+      itemTotal,
+      coupon ? coupon.code : null,
+      discount,
     ]);
     res.send({
       order_id: dbResponse.lastID,
+      item_total: itemTotal,
+      discount,
+      coupon_code: coupon ? coupon.code : null,
+      total_amount: toPay,
       message:
         "Thank you for ordering at Spicy Cravings! We hope you enjoy our delicious food and have a wonderful dining experience.",
     });
@@ -331,10 +442,225 @@ app.post("/cart", authenticationToken, async (req, res) => {
   }
 });
 
+/* ---------- saved delivery addresses ---------- */
+
+const MAX_ADDRESSES = 20;
+
+// the user's address book as the frontend uses it; makes sure that, when
+// there are addresses, exactly one is the delivery address
+const getAddressBook = async (username) => {
+  const rows = await db.all(
+    `select id, tag, address, lat, lng, is_selected from address
+     where username = ? order by id`,
+    [username]
+  );
+  let selected = rows.find((row) => row.is_selected);
+  if (!selected && rows.length > 0) {
+    selected = rows[0];
+    await db.run(`update address set is_selected = 1 where id = ?`, [
+      selected.id,
+    ]);
+  }
+  return {
+    addresses: rows.map(({ id, tag, address, lat, lng }) => ({
+      id,
+      tag,
+      address,
+      lat,
+      lng,
+    })),
+    selectedId: selected ? selected.id : null,
+  };
+};
+
+// checks an address sent by the frontend; returns [error, clean values]
+const readAddress = (body = {}) => {
+  const tag = typeof body.tag === "string" ? body.tag.trim() : "";
+  const address = typeof body.address === "string" ? body.address.trim() : "";
+  const toCoordinate = (value) =>
+    value === null || value === undefined || value === ""
+      ? null
+      : Number.isFinite(Number(value))
+      ? Number(value)
+      : NaN;
+  const lat = toCoordinate(body.lat);
+  const lng = toCoordinate(body.lng);
+  if (tag === "" || tag.length > 30) return ["Give the address a label of up to 30 characters"];
+  if (address === "" || address.length > 500) return ["Enter an address of up to 500 characters"];
+  if (Number.isNaN(lat) || Number.isNaN(lng) || (lat === null) !== (lng === null)) {
+    return ["Location coordinates are not valid"];
+  }
+  if (lat !== null && (Math.abs(lat) > 90 || Math.abs(lng) > 180)) {
+    return ["Location coordinates are not valid"];
+  }
+  return [null, { tag, address, lat, lng }];
+};
+
+const selectAddressRow = async (username, id) => {
+  await db.run(`update address set is_selected = 0 where username = ?`, [
+    username,
+  ]);
+  await db.run(
+    `update address set is_selected = 1 where id = ? and username = ?`,
+    [id, username]
+  );
+};
+
+// the address must belong to the logged-in user
+const findOwnAddress = (username, id) =>
+  db.get(`select id, is_selected from address where id = ? and username = ?`, [
+    Number(id),
+    username,
+  ]);
+
+const sendAddressError = (res, e, action) => {
+  console.log(`Address ${action} error: ${e.message}`);
+  res.status(500);
+  res.send(`Could not ${action} the address`);
+};
+
+//list saved addresses
+app.get("/addresses", authenticationToken, async (req, res) => {
+  try {
+    res.send(await getAddressBook(req.username));
+  } catch (e) {
+    sendAddressError(res, e, "load");
+  }
+});
+
+//add an address; it becomes the delivery address
+app.post("/addresses", authenticationToken, async (req, res) => {
+  const { username } = req;
+  const [error, values] = readAddress(req.body);
+  if (error) {
+    res.status(400);
+    res.send(error);
+    return;
+  }
+  try {
+    const { n } = await db.get(
+      `select count(*) as n from address where username = ?`,
+      [username]
+    );
+    if (n >= MAX_ADDRESSES) {
+      res.status(400);
+      res.send(`You can save up to ${MAX_ADDRESSES} addresses`);
+      return;
+    }
+    const { lastID } = await db.run(
+      `insert into address (username, tag, address, lat, lng) values (?, ?, ?, ?, ?)`,
+      [username, values.tag, values.address, values.lat, values.lng]
+    );
+    await selectAddressRow(username, lastID);
+    res.send({ ...(await getAddressBook(username)), savedId: lastID });
+  } catch (e) {
+    sendAddressError(res, e, "save");
+  }
+});
+
+//one-time move of addresses kept in the browser by older versions of the
+//site; only runs while the user has no saved addresses, so it can't duplicate
+app.post("/addresses/import", authenticationToken, async (req, res) => {
+  const { username } = req;
+  const { addresses, selectedId } = req.body || {};
+  if (!Array.isArray(addresses)) {
+    res.status(400);
+    res.send("Nothing to import");
+    return;
+  }
+  try {
+    const { n } = await db.get(
+      `select count(*) as n from address where username = ?`,
+      [username]
+    );
+    if (n === 0) {
+      let selectedNewId = null;
+      for (const each of addresses.slice(0, MAX_ADDRESSES)) {
+        const [error, values] = readAddress(each);
+        if (error) continue;
+        const { lastID } = await db.run(
+          `insert into address (username, tag, address, lat, lng) values (?, ?, ?, ?, ?)`,
+          [username, values.tag, values.address, values.lat, values.lng]
+        );
+        if (each.id !== undefined && each.id === selectedId) selectedNewId = lastID;
+      }
+      if (selectedNewId !== null) await selectAddressRow(username, selectedNewId);
+    }
+    res.send(await getAddressBook(username));
+  } catch (e) {
+    sendAddressError(res, e, "import");
+  }
+});
+
+//change an address; it becomes the delivery address
+app.put("/addresses/:id", authenticationToken, async (req, res) => {
+  const { username } = req;
+  const [error, values] = readAddress(req.body);
+  if (error) {
+    res.status(400);
+    res.send(error);
+    return;
+  }
+  try {
+    const own = await findOwnAddress(username, req.params.id);
+    if (!own) {
+      res.status(404);
+      res.send("Address not found");
+      return;
+    }
+    await db.run(
+      `update address set tag = ?, address = ?, lat = ?, lng = ? where id = ? and username = ?`,
+      [values.tag, values.address, values.lat, values.lng, own.id, username]
+    );
+    await selectAddressRow(username, own.id);
+    res.send(await getAddressBook(username));
+  } catch (e) {
+    sendAddressError(res, e, "update");
+  }
+});
+
+//make an address the delivery address
+app.put("/addresses/:id/select", authenticationToken, async (req, res) => {
+  const { username } = req;
+  try {
+    const own = await findOwnAddress(username, req.params.id);
+    if (!own) {
+      res.status(404);
+      res.send("Address not found");
+      return;
+    }
+    await selectAddressRow(username, own.id);
+    res.send(await getAddressBook(username));
+  } catch (e) {
+    sendAddressError(res, e, "select");
+  }
+});
+
+//delete an address; if it was the delivery address, the oldest remaining
+//one takes over
+app.delete("/addresses/:id", authenticationToken, async (req, res) => {
+  const { username } = req;
+  try {
+    const own = await findOwnAddress(username, req.params.id);
+    if (!own) {
+      res.status(404);
+      res.send("Address not found");
+      return;
+    }
+    await db.run(`delete from address where id = ? and username = ?`, [
+      own.id,
+      username,
+    ]);
+    res.send(await getAddressBook(username));
+  } catch (e) {
+    sendAddressError(res, e, "delete");
+  }
+});
+
 //order history api: orders placed by the logged-in user, newest first
 app.get("/order-history", authenticationToken, async (req, res) => {
   const { username } = req;
-  const selectOrdersQuery = `SELECT order_id, order_placed, items_in_cart, total_amount, cart, location
+  const selectOrdersQuery = `SELECT order_id, order_placed, items_in_cart, total_amount, cart, location, item_total, coupon_code, discount
                             FROM order_history
                             WHERE username = ?
                             ORDER BY order_id DESC`;
@@ -353,6 +679,12 @@ app.get("/order-history", authenticationToken, async (req, res) => {
         order_placed: order.order_placed,
         items_in_cart: order.items_in_cart,
         total_amount: order.total_amount,
+        item_total:
+          order.item_total === null || order.item_total === undefined
+            ? order.total_amount
+            : order.item_total,
+        coupon_code: order.coupon_code || null,
+        discount: order.discount || 0,
         location: order.location,
         cart_items: cartItems,
       };

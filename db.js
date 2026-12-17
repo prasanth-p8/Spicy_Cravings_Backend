@@ -39,6 +39,19 @@ const SCHEMA = [
     location varchar(100),
     foreign key (username) references user (username) on delete cascade
   )`,
+  // saved delivery addresses; is_selected marks the one orders go to
+  `create table if not exists address (
+    id integer primary key autoincrement,
+    username varchar(100) not null,
+    tag varchar(30) not null,
+    address text not null,
+    lat real,
+    lng real,
+    is_selected integer not null default 0,
+    created_at datetime default current_timestamp,
+    foreign key (username) references user (username) on delete cascade
+  )`,
+  `create index if not exists address_username on address(username)`,
 ];
 
 const toParams = (params = []) =>
@@ -122,6 +135,18 @@ const prepareSchema = async (db) => {
   );
   if (!userColumns.some((column) => column.name === "picture")) {
     await db.run(`alter table user add column picture text`);
+  }
+  // coupon details on orders; total_amount stays what the customer paid
+  const orderColumns = await db.all(`pragma table_info(order_history)`);
+  const orderColumnsToAdd = [
+    ["item_total", "int"],
+    ["coupon_code", "varchar(30)"],
+    ["discount", "int not null default 0"],
+  ];
+  for (const [name, type] of orderColumnsToAdd) {
+    if (!orderColumns.some((column) => column.name === name)) {
+      await db.run(`alter table order_history add column ${name} ${type}`);
+    }
   }
 };
 
