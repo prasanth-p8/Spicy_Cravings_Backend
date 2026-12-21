@@ -52,6 +52,22 @@ const SCHEMA = [
     foreign key (username) references user (username) on delete cascade
   )`,
   `create index if not exists address_username on address(username)`,
+  // the cart of each account, so it follows the user to other devices.
+  // items: JSON list of { id, quantity }; dish details come from the menu
+  `create table if not exists saved_cart (
+    username varchar(100) primary key,
+    items text not null,
+    updated_at integer not null,
+    foreign key (username) references user (username) on delete cascade
+  )`,
+  // one-time codes for "forgot password"; only a hash of the code is kept
+  `create table if not exists password_reset (
+    username varchar(100) primary key,
+    code_hash text not null,
+    expires_at integer not null,
+    attempts integer not null default 0,
+    foreign key (username) references user (username) on delete cascade
+  )`,
 ];
 
 const toParams = (params = []) =>

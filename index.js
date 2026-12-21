@@ -4,6 +4,8 @@ const jwt = require("jsonwebtoken");
 const cors = require("cors");
 const crypto = require("crypto");
 const { OAuth2Client } = require("google-auth-library");
+const { createLimiter, tooManyMessage } = require("./limits");
+const { isMailReady, sendMail } = require("./mailer");
 const { openDatabase, prepareSchema } = require("./db");
 const {
   COUPONS,
@@ -27,9 +29,26 @@ const GOOGLE_CLIENT_ID =
   "901976890381-lnqoki569afmou8e7mtrut4on71mnkcf.apps.googleusercontent.com";
 const googleClient = new OAuth2Client();
 
+// wrong passwords: 8 tries per 15 minutes from one address
+const loginLimiter = createLimiter({ windowMs: 15 * 60 * 1000, max: 8 });
+// new accounts: 10 per hour from one address
+const registerLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
+
+// reset code emails: 5 per hour from one address
+const resetLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 5 });
+
+// how long a login lasts before the user has to log in again
+const LOGIN_DAYS = 30;
+const signLoginToken = (username) =>
+  jwt.sign({ username }, JWT_SECRET, { expiresIn: `${LOGIN_DAYS}d` });
+
 const app = express();
+// Render puts one proxy in front of the server; this makes req.ip the
+// visitor's address rather than the proxy's
+app.set("trust proxy", 1);
 app.use(cors());
-app.use(express.json());
+// room for an uploaded profile photo (the site sends one of about 30-60kb)
+app.use(express.json({ limit: "300kb" }));
 
 // Turso when TURSO_DATABASE_URL is set, the local spicycravings.db otherwise
 // (see db.js)
@@ -59,6 +78,13 @@ initializeDBAndServer();
 
 //register user api
 app.post("/register", async (req, res) => {
+  const wait = registerLimiter.waitMinutes(req.ip);
+  if (wait > 0) {
+    res.status(429);
+    res.send(tooManyMessage(wait));
+    return;
+  }
+  registerLimiter.add(req.ip);
   const { username, firstname, lastname, email, password, gender } = req.body;
   const selectUserQuery = `select * from user where username = ?`;
   const dbUser = await db.get(selectUserQuery, [username]);
@@ -84,22 +110,32 @@ app.post("/register", async (req, res) => {
 
 //login user api
 app.post("/login", async (req, res) => {
+  const wait = loginLimiter.waitMinutes(req.ip);
+  if (wait > 0) {
+    res.status(429);
+    res.send(tooManyMessage(wait));
+    return;
+  }
   const { username, password } = req.body;
   const selectUserQuery = `select * from user where username = ?`;
   const dbUser = await db.get(selectUserQuery, [username]);
   if (dbUser !== undefined) {
-    const isPasswordMatched = await bcrypt.compare(password, dbUser.password);
+    //google-only accounts have no password
+    const isPasswordMatched =
+      typeof password === "string" &&
+      typeof dbUser.password === "string" &&
+      (await bcrypt.compare(password, dbUser.password));
     if (isPasswordMatched) {
-      const payload = {
-        username: username,
-      };
-      const jwtToken = jwt.sign(payload, JWT_SECRET);
+      loginLimiter.reset(req.ip);
+      const jwtToken = signLoginToken(dbUser.username);
       res.send({ jwtToken });
     } else {
+      loginLimiter.add(req.ip);
       res.status(400);
       res.send("Invalid password");
     }
   } else {
+    loginLimiter.add(req.ip);
     res.status(400);
     res.send("Invalid username");
   }
@@ -166,11 +202,13 @@ app.post("/auth/google", async (req, res) => {
     ]);
 
     if (dbUser !== undefined) {
-      // Keep the photo current if they changed it on Google.
-      await db.run(`update user set picture = ? where username = ?`, [
-        picture,
-        dbUser.username,
-      ]);
+      // Keep the photo current if they changed it on Google, unless they
+      // uploaded their own (stored as a data: address)
+      await db.run(
+        `update user set picture = ? where username = ?
+         and (picture is null or picture not like 'data:%')`,
+        [picture, dbUser.username]
+      );
     } else {
       // Same verified email already registered with a password: link them.
       dbUser = await db.get(
@@ -184,7 +222,9 @@ app.post("/auth/google", async (req, res) => {
           return;
         }
         await db.run(
-          `update user set google_id = ?, picture = ? where username = ?`,
+          `update user set google_id = ?,
+           picture = case when picture like 'data:%' then picture else ? end
+           where username = ?`,
           [sub, picture, dbUser.username]
         );
       } else {
@@ -213,7 +253,7 @@ app.post("/auth/google", async (req, res) => {
       }
     }
 
-    const jwtToken = jwt.sign({ username: dbUser.username }, JWT_SECRET);
+    const jwtToken = signLoginToken(dbUser.username);
     res.send({ jwtToken });
   } catch (e) {
     console.log(`Google sign-in error: ${e.message}`);
@@ -232,15 +272,21 @@ const authenticationToken = (req, res, next) => {
   }
 
   if (jwtToken !== undefined) {
-    jwt.verify(jwtToken, JWT_SECRET, async (error, payload) => {
-      if (error) {
-        res.status(401);
-        res.send("Invalid JWT Token");
-      } else {
-        req.username = payload.username;
-        next();
+    // maxAge also ends logins made before tokens carried an expiry date
+    jwt.verify(
+      jwtToken,
+      JWT_SECRET,
+      { maxAge: `${LOGIN_DAYS}d` },
+      (error, payload) => {
+        if (error) {
+          res.status(401);
+          res.send("Invalid JWT Token");
+        } else {
+          req.username = payload.username;
+          next();
+        }
       }
-    });
+    );
   } else {
     res.status(401);
     res.send("Invalid JWT Token");
@@ -324,16 +370,30 @@ const getUsedCouponCodes = async (username) => {
   return new Set(rows.map((row) => row.coupon_code));
 };
 
-//coupons api: every coupon, and whether this user may still use it
+//coupons api: every coupon, and whether this user may still use it.
+//With ?item_total=950 each coupon also says what it saves on that total
+//(discount) and why it can't be used (problem, or null), so the cart page
+//shows the server's own sums instead of repeating them.
 app.get("/coupons", authenticationToken, async (req, res) => {
   try {
     const usedCodes = await getUsedCouponCodes(req.username);
+    const itemTotal = Number(req.query.item_total);
+    const hasTotal =
+      req.query.item_total !== undefined &&
+      Number.isInteger(itemTotal) &&
+      itemTotal >= 0;
     res.send(
-      COUPONS.map((coupon) => ({
-        ...coupon,
+      COUPONS.map((coupon) => {
         //a once-per-user coupon is gone once an order has used it
-        available: !(coupon.oncePerUser && usedCodes.has(coupon.code)),
-      }))
+        const alreadyUsed = coupon.oncePerUser && usedCodes.has(coupon.code);
+        const details = { ...coupon, available: !alreadyUsed };
+        if (hasTotal) {
+          details.itemTotal = itemTotal;
+          details.problem = getCouponProblem(coupon, itemTotal, alreadyUsed);
+          details.discount = details.problem ? 0 : getDiscount(coupon, itemTotal);
+        }
+        return details;
+      })
     );
   } catch (e) {
     console.log(`Coupons error: ${e.message}`);
@@ -748,6 +808,14 @@ app.put("/profile", authenticationToken, async (req, res) => {
         `update address set username = ? where username = ?`,
         [values.username, username],
       ]);
+      statements.push([
+        `update saved_cart set username = ? where username = ?`,
+        [values.username, username],
+      ]);
+      statements.push([
+        `update password_reset set username = ? where username = ?`,
+        [values.username, username],
+      ]);
     }
     await db.batch(statements);
 
@@ -760,13 +828,294 @@ app.put("/profile", authenticationToken, async (req, res) => {
       profile,
       //logins carry the username, so a new one needs a new login token
       jwtToken: renamed
-        ? jwt.sign({ username: values.username }, JWT_SECRET)
+        ? signLoginToken(values.username)
         : null,
     });
   } catch (e) {
     console.log(`Profile update error: ${e.message}`);
     res.status(500);
     res.send("Could not save your details");
+  }
+});
+
+// an uploaded photo: a data address holding a real JPEG, PNG or WebP image
+const MAX_PICTURE_LENGTH = 250000; // characters, about 180kb of image
+const readPicture = (picture) => {
+  if (typeof picture !== "string" || picture.length > MAX_PICTURE_LENGTH) {
+    return null;
+  }
+  const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(
+    picture
+  );
+  if (!match) return null;
+  // check the file itself, not only what the address claims
+  const bytes = Buffer.from(match[2], "base64");
+  const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  const isPng = bytes.slice(0, 8).equals(
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  );
+  const isWebp =
+    bytes.slice(0, 4).toString("ascii") === "RIFF" &&
+    bytes.slice(8, 12).toString("ascii") === "WEBP";
+  const ok = { jpeg: isJpeg, png: isPng, webp: isWebp }[match[1]];
+  return ok ? picture : null;
+};
+
+const selectProfile = (username) =>
+  db.get(
+    `select username, firstname, lastname, email, gender, picture,
+      google_id is not null as google_linked from user where username = ?`,
+    [username]
+  );
+
+//upload a profile photo
+app.put("/profile/picture", authenticationToken, async (req, res) => {
+  const picture = readPicture(req.body && req.body.picture);
+  if (!picture) {
+    res.status(400);
+    res.send("Choose a JPG, PNG or WebP image");
+    return;
+  }
+  try {
+    await db.run(`update user set picture = ? where username = ?`, [
+      picture,
+      req.username,
+    ]);
+    res.send({ profile: await selectProfile(req.username) });
+  } catch (e) {
+    console.log(`Picture update error: ${e.message}`);
+    res.status(500);
+    res.send("Could not save your photo");
+  }
+});
+
+//remove the profile photo: the avatar goes back to the default one
+app.delete("/profile/picture", authenticationToken, async (req, res) => {
+  try {
+    await db.run(`update user set picture = null where username = ?`, [
+      req.username,
+    ]);
+    res.send({ profile: await selectProfile(req.username) });
+  } catch (e) {
+    console.log(`Picture remove error: ${e.message}`);
+    res.status(500);
+    res.send("Could not remove your photo");
+  }
+});
+
+// ---------- saved cart ----------
+// GET /saved-cart: the account's cart, with each dish's details from today's
+// menu (dishes no longer on the menu are left out).
+// PUT /saved-cart { items: [{ id, quantity }] }: replaces it.
+const MAX_CART_DISHES = 50;
+
+app.get("/saved-cart", authenticationToken, async (req, res) => {
+  try {
+    const row = await db.get(`select items from saved_cart where username = ?`, [
+      req.username,
+    ]);
+    let saved = [];
+    try {
+      saved = row ? JSON.parse(row.items) : [];
+    } catch (error) {
+      saved = [];
+    }
+    if (!Array.isArray(saved) || saved.length === 0) {
+      res.send({ items: [] });
+      return;
+    }
+    const ids = saved.map((item) => Number(item.id));
+    const dishes = await db.all(
+      `select * from menu where item_code in (${ids.map(() => "?").join(", ")})`,
+      ids
+    );
+    const byId = new Map(dishes.map((dish) => [Number(dish.item_code), dish]));
+    const items = saved
+      .filter((item) => byId.has(Number(item.id)))
+      .map((item) => {
+        const dish = byId.get(Number(item.id));
+        return {
+          id: dish.item_code,
+          itemName: dish.item_name,
+          category: dish.category,
+          price: dish.price,
+          foodLabel: dish.food_label,
+          mustTry: dish.must_try,
+          imgUrl: dish.img_url,
+          quantity: item.quantity,
+        };
+      });
+    res.send({ items });
+  } catch (e) {
+    console.log(`Saved cart error: ${e.message}`);
+    res.status(500);
+    res.send("Could not load your cart");
+  }
+});
+
+app.put("/saved-cart", authenticationToken, async (req, res) => {
+  const { items } = req.body || {};
+  const valid =
+    Array.isArray(items) &&
+    items.length <= MAX_CART_DISHES &&
+    items.every(
+      (item) =>
+        item &&
+        Number.isInteger(Number(item.id)) &&
+        Number.isInteger(item.quantity) &&
+        item.quantity >= 1 &&
+        item.quantity <= 50
+    );
+  if (!valid) {
+    res.status(400);
+    res.send("Each dish needs an id and a quantity from 1 to 50");
+    return;
+  }
+  try {
+    const stored = JSON.stringify(
+      items.map((item) => ({ id: Number(item.id), quantity: item.quantity }))
+    );
+    await db.run(
+      `insert into saved_cart (username, items, updated_at) values (?, ?, ?)
+       on conflict(username) do update set
+         items = excluded.items, updated_at = excluded.updated_at`,
+      [req.username, stored, Date.now()]
+    );
+    res.send({ saved: true });
+  } catch (e) {
+    console.log(`Saved cart error: ${e.message}`);
+    res.status(500);
+    res.send("Could not save your cart");
+  }
+});
+
+// ---------- forgot password ----------
+// 1. POST /password-reset/request { account }: account is a username or an
+//    email. Emails a 6-digit code that works for 15 minutes.
+// 2. POST /password-reset/confirm { account, code, password }: sets the new
+//    password. 5 wrong codes and the code stops working.
+const RESET_MINUTES = 15;
+const RESET_MAX_TRIES = 5;
+
+const hashResetCode = (username, code) =>
+  crypto
+    .createHmac("sha256", JWT_SECRET)
+    .update(`${username}:${code}`)
+    .digest("hex");
+
+const findAccount = (account) =>
+  typeof account === "string" && account.trim() !== ""
+    ? db.get(
+        `select username, email, firstname from user
+         where username = ? or lower(email) = lower(?)`,
+        [account.trim(), account.trim()]
+      )
+    : undefined;
+
+app.post("/password-reset/request", async (req, res) => {
+  if (!isMailReady()) {
+    res.status(503);
+    res.send(
+      "Password reset by email isn't switched on yet. Please contact us to reset your password."
+    );
+    return;
+  }
+  const wait = resetLimiter.waitMinutes(req.ip);
+  if (wait > 0) {
+    res.status(429);
+    res.send(tooManyMessage(wait));
+    return;
+  }
+  resetLimiter.add(req.ip);
+  //the same answer whether or not the account exists, so this can't be
+  //used to find out who has an account
+  const answer = {
+    message:
+      "If that account exists, we've emailed a 6-digit code to its email address.",
+  };
+  try {
+    const user = await findAccount(req.body.account);
+    if (!user || !user.email) {
+      res.send(answer);
+      return;
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+    await db.run(
+      `insert into password_reset (username, code_hash, expires_at, attempts)
+       values (?, ?, ?, 0)
+       on conflict(username) do update set
+         code_hash = excluded.code_hash,
+         expires_at = excluded.expires_at,
+         attempts = 0`,
+      [
+        user.username,
+        hashResetCode(user.username, code),
+        Date.now() + RESET_MINUTES * 60 * 1000,
+      ]
+    );
+    const name = user.firstname || user.username;
+    await sendMail({
+      to: user.email,
+      subject: `Your Spicy Cravings reset code: ${code}`,
+      text: `Hi ${name},\n\nYour code to reset the password for @${user.username} is ${code}. It works for ${RESET_MINUTES} minutes.\n\nIf you didn't ask for this, you can ignore this email; your password stays the same.`,
+      html: `<p>Hi ${name},</p><p>Your code to reset the password for <b>@${user.username}</b> is:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>It works for ${RESET_MINUTES} minutes.</p><p style="color:#666">If you didn't ask for this, you can ignore this email; your password stays the same.</p>`,
+    });
+    res.send(answer);
+  } catch (e) {
+    console.log(`Password reset error: ${e.message}`);
+    res.status(500);
+    res.send("Couldn't send the code right now. Please try again.");
+  }
+});
+
+app.post("/password-reset/confirm", async (req, res) => {
+  const { account, code, password } = req.body;
+  if (typeof password !== "string" || password.length < 8) {
+    res.status(400);
+    res.send("New password needs at least 8 characters");
+    return;
+  }
+  if (password.length > 100) {
+    res.status(400);
+    res.send("New password can be at most 100 characters");
+    return;
+  }
+  const wrongCode = "That code is wrong or has expired. Ask for a new one.";
+  try {
+    const user = await findAccount(account);
+    const reset = user
+      ? await db.get(`select * from password_reset where username = ?`, [
+          user.username,
+        ])
+      : undefined;
+    if (!reset || reset.expires_at < Date.now() || reset.attempts >= RESET_MAX_TRIES) {
+      res.status(400);
+      res.send(wrongCode);
+      return;
+    }
+    const given = hashResetCode(user.username, String(code || "").trim());
+    const matches =
+      given.length === reset.code_hash.length &&
+      crypto.timingSafeEqual(Buffer.from(given), Buffer.from(reset.code_hash));
+    if (!matches) {
+      await db.run(
+        `update password_reset set attempts = attempts + 1 where username = ?`,
+        [user.username]
+      );
+      res.status(400);
+      res.send(wrongCode);
+      return;
+    }
+    const hashedPassword = await bcrypt.hash(password, 10);
+    await db.batch([
+      [`update user set password = ? where username = ?`, [hashedPassword, user.username]],
+      [`delete from password_reset where username = ?`, [user.username]],
+    ]);
+    res.send({ message: "Your password is changed. You can log in now." });
+  } catch (e) {
+    console.log(`Password reset error: ${e.message}`);
+    res.status(500);
+    res.send("Couldn't change the password right now. Please try again.");
   }
 });
 

@@ -4,7 +4,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test",
     "dev": "nodemon --exec \"node --env-file=.env\" index.js",
     "db:copy-to-turso": "node --env-file=.env scripts/copy-to-turso.js"
   },
