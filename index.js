@@ -302,7 +302,8 @@ app.get("/menu", authenticationToken, async (req, res) => {
 //profile page api
 app.get("/profile", authenticationToken, async (req, res) => {
   const { username } = req;
-  const selectUserQuery = `select username, firstname, lastname, email, gender, picture from user where username = ?`;
+  const selectUserQuery = `select username, firstname, lastname, email, gender, picture,
+    google_id is not null as google_linked from user where username = ?`;
   const dbUser = await db.get(selectUserQuery, [username]);
   if (!dbUser) {
     res.status(401);
@@ -681,6 +682,141 @@ app.delete("/addresses/:id", authenticationToken, async (req, res) => {
     res.send(await getAddressBook(username));
   } catch (e) {
     sendAddressError(res, e, "delete");
+  }
+});
+
+/* ---------- editing the profile ---------- */
+
+const GENDERS = ["male", "female", "prefer_not_to_say"];
+const USERNAME_PATTERN = /^[A-Za-z0-9_.]{3,30}$/;
+
+// checks the editable details; returns [error, clean values]
+const readProfile = (body = {}) => {
+  const text = (value) => (typeof value === "string" ? value.trim() : "");
+  const firstname = text(body.firstname);
+  const lastname = text(body.lastname);
+  const username = text(body.username);
+  const gender = text(body.gender);
+  if (firstname === "" || firstname.length > 50) {
+    return ["Enter a first name of up to 50 characters"];
+  }
+  if (lastname.length > 50) return ["Last name can be up to 50 characters"];
+  if (!USERNAME_PATTERN.test(username)) {
+    return [
+      "Username needs 3 to 30 letters, numbers, dots or underscores, with no spaces",
+    ];
+  }
+  if (!GENDERS.includes(gender)) return ["Choose a gender option"];
+  return [null, { firstname, lastname, username, gender }];
+};
+
+//update name, username and gender; the email can't be changed here
+app.put("/profile", authenticationToken, async (req, res) => {
+  const { username } = req;
+  const [error, values] = readProfile(req.body);
+  if (error) {
+    res.status(400);
+    res.send(error);
+    return;
+  }
+  try {
+    const renamed = values.username !== username;
+    if (renamed) {
+      const taken = await db.get(
+        `select 1 as found from user where lower(username) = lower(?) and username != ?`,
+        [values.username, username]
+      );
+      if (taken) {
+        res.status(400);
+        res.send("That username is taken. Try another one.");
+        return;
+      }
+    }
+    // one transaction: a new username moves the user's orders and
+    // addresses with it (foreign keys are checked when it commits)
+    const statements = [["pragma defer_foreign_keys = on"]];
+    statements.push([
+      `update user set firstname = ?, lastname = ?, gender = ?, username = ? where username = ?`,
+      [values.firstname, values.lastname, values.gender, values.username, username],
+    ]);
+    if (renamed) {
+      statements.push([
+        `update order_history set username = ? where username = ?`,
+        [values.username, username],
+      ]);
+      statements.push([
+        `update address set username = ? where username = ?`,
+        [values.username, username],
+      ]);
+    }
+    await db.batch(statements);
+
+    const profile = await db.get(
+      `select username, firstname, lastname, email, gender, picture,
+        google_id is not null as google_linked from user where username = ?`,
+      [values.username]
+    );
+    res.send({
+      profile,
+      //logins carry the username, so a new one needs a new login token
+      jwtToken: renamed
+        ? jwt.sign({ username: values.username }, JWT_SECRET)
+        : null,
+    });
+  } catch (e) {
+    console.log(`Profile update error: ${e.message}`);
+    res.status(500);
+    res.send("Could not save your details");
+  }
+});
+
+//change the password: needs the current one, except for Google sign-in
+//accounts, which may set a password without one
+app.put("/profile/password", authenticationToken, async (req, res) => {
+  const { username } = req;
+  const { current_password, new_password } = req.body || {};
+  if (typeof new_password !== "string" || new_password.length < 8) {
+    res.status(400);
+    res.send("New password needs at least 8 characters");
+    return;
+  }
+  if (new_password.length > 100) {
+    res.status(400);
+    res.send("New password can be up to 100 characters");
+    return;
+  }
+  try {
+    const dbUser = await db.get(
+      `select password, google_id from user where username = ?`,
+      [username]
+    );
+    if (!dbUser) {
+      res.status(401);
+      res.send("Invalid JWT Token");
+      return;
+    }
+    const hasCurrent =
+      typeof current_password === "string" && current_password !== "";
+    if (!hasCurrent && !dbUser.google_id) {
+      res.status(400);
+      res.send("Enter your current password");
+      return;
+    }
+    if (hasCurrent && !(await bcrypt.compare(current_password, dbUser.password))) {
+      res.status(400);
+      res.send("Current password is incorrect");
+      return;
+    }
+    const hashedPassword = await bcrypt.hash(new_password, 10);
+    await db.run(`update user set password = ? where username = ?`, [
+      hashedPassword,
+      username,
+    ]);
+    res.send({ message: "Password updated" });
+  } catch (e) {
+    console.log(`Password update error: ${e.message}`);
+    res.status(500);
+    res.send("Could not change your password");
   }
 });
 

@@ -108,6 +108,19 @@ const openLocalFile = (filename, options = {}) => {
         changes: Number(result.changes),
       };
     },
+    // several statements in one transaction, like Turso's batch
+    batch: async (statements) => {
+      database.exec("begin");
+      try {
+        for (const [sql, params] of statements) {
+          database.prepare(sql).run(...toParams(params));
+        }
+        database.exec("commit");
+      } catch (error) {
+        database.exec("rollback");
+        throw error;
+      }
+    },
     close: () => database.close(),
   };
 };
