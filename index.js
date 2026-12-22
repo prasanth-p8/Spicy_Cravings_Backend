@@ -6,6 +6,11 @@ const crypto = require("crypto");
 const { OAuth2Client } = require("google-auth-library");
 const { createLimiter, tooManyMessage } = require("./limits");
 const { isMailReady, sendMail } = require("./mailer");
+const {
+  getUsernameProblem,
+  getUsernameCandidates,
+  pickGoogleUsername,
+} = require("./usernames");
 const { openDatabase, prepareSchema } = require("./db");
 const {
   COUPONS,
@@ -34,6 +39,8 @@ const loginLimiter = createLimiter({ windowMs: 15 * 60 * 1000, max: 8 });
 // new accounts: 10 per hour from one address
 const registerLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
 
+// "is this username free?" checks while typing: 100 per 10 minutes
+const usernameCheckLimiter = createLimiter({ windowMs: 10 * 60 * 1000, max: 100 });
 // reset code emails: 5 per hour from one address
 const resetLimiter = createLimiter({ windowMs: 60 * 60 * 1000, max: 5 });
 
@@ -76,6 +83,65 @@ const initializeDBAndServer = async () => {
 //initializing Database and Server function call
 initializeDBAndServer();
 
+// "Ravi" and "ravi" count as the same username
+const isUsernameTaken = async (username) =>
+  Boolean(
+    await db.get(
+      `select 1 as found from user where lower(username) = lower(?)`,
+      [username]
+    )
+  );
+
+const SUGGESTIONS_SHOWN = 4;
+const suggestUsernames = async (values) => {
+  const candidates = getUsernameCandidates(values);
+  const rows = await db.all(
+    `select lower(username) as name from user
+     where lower(username) in (${candidates.map(() => "?").join(", ")})`,
+    candidates
+  );
+  const taken = new Set(rows.map((row) => row.name));
+  return candidates
+    .filter((name) => !taken.has(name))
+    .slice(0, SUGGESTIONS_SHOWN);
+};
+
+//username check api, for the Register and Profile pages: can this username be used, and
+//if not, why and which similar ones are free
+app.post("/username-check", async (req, res) => {
+  const wait = usernameCheckLimiter.waitMinutes(req.ip);
+  if (wait > 0) {
+    res.status(429);
+    res.send(tooManyMessage(wait));
+    return;
+  }
+  usernameCheckLimiter.add(req.ip);
+  const text = (value) =>
+    typeof value === "string" ? value.trim().slice(0, 100) : "";
+  const username = text(req.body.username);
+  try {
+    let problem = getUsernameProblem(username);
+    if (!problem && (await isUsernameTaken(username))) {
+      problem = "That username is taken";
+    }
+    res.send({
+      available: problem === null,
+      problem,
+      suggestions: problem
+        ? await suggestUsernames({
+            username,
+            firstname: text(req.body.firstname),
+            lastname: text(req.body.lastname),
+          })
+        : [],
+    });
+  } catch (e) {
+    console.log(`Username check error: ${e.message}`);
+    res.status(500);
+    res.send("Could not check the username");
+  }
+});
+
 //register user api
 app.post("/register", async (req, res) => {
   const wait = registerLimiter.waitMinutes(req.ip);
@@ -85,10 +151,37 @@ app.post("/register", async (req, res) => {
     return;
   }
   registerLimiter.add(req.ip);
-  const { username, firstname, lastname, email, password, gender } = req.body;
-  const selectUserQuery = `select * from user where username = ?`;
-  const dbUser = await db.get(selectUserQuery, [username]);
-  if (dbUser === undefined) {
+  const { firstname, lastname, password, gender } = req.body;
+  const text = (value) => (typeof value === "string" ? value.trim() : "");
+  const username = text(req.body.username);
+  const email = text(req.body.email);
+  const problem =
+    getUsernameProblem(username) ||
+    (email === "" ? "Enter your email" : null) ||
+    (typeof password !== "string" || password.length < 8
+      ? "Password needs at least 8 characters"
+      : null);
+  if (problem) {
+    res.status(400);
+    res.send(problem);
+    return;
+  }
+  try {
+    //409 tells the page to show free usernames
+    if (await isUsernameTaken(username)) {
+      res.status(409);
+      res.send("That username is taken");
+      return;
+    }
+    const emailUsed = await db.get(
+      `select 1 as found from user where lower(email) = lower(?)`,
+      [email]
+    );
+    if (emailUsed) {
+      res.status(400);
+      res.send("That email already has an account. Try logging in.");
+      return;
+    }
     const hashedPassword = await bcrypt.hash(password, 10);
     const createUserQuery = `insert into 
     user(username, firstname, lastname, password, email, gender)
@@ -102,9 +195,10 @@ app.post("/register", async (req, res) => {
       gender,
     ]);
     res.send(`last created id: ${dbResponse.lastID}`);
-  } else {
-    res.status(400);
-    res.send("user already exits! Try with new one...");
+  } catch (e) {
+    console.log(`Register error: ${e.message}`);
+    res.status(500);
+    res.send("Could not create your account. Please try again.");
   }
 });
 
@@ -140,24 +234,6 @@ app.post("/login", async (req, res) => {
     res.send("Invalid username");
   }
 });
-
-// Turns "Jane.Doe+food@gmail.com" into a free username such as "janedoe" or "janedoe2".
-const createUniqueUsername = async (email) => {
-  const base =
-    email
-      .split("@")[0]
-      .toLowerCase()
-      .replace(/[^a-z0-9_]/g, "")
-      .slice(0, 30) || "user";
-  let candidate = base;
-  for (let suffix = 2; ; suffix += 1) {
-    const taken = await db.get(`select 1 from user where username = ?`, [
-      candidate,
-    ]);
-    if (!taken) return candidate;
-    candidate = `${base}${suffix}`;
-  }
-};
 
 //google sign-in api: logs in, or registers on first use
 app.post("/auth/google", async (req, res) => {
@@ -230,7 +306,10 @@ app.post("/auth/google", async (req, res) => {
       } else {
         // First visit: create the account. Its password is random and never
         // shown, so this account can only sign in through Google.
-        const username = await createUniqueUsername(email);
+        const username = await pickGoogleUsername(
+          { email, firstname: given_name, lastname: family_name },
+          suggestUsernames
+        );
         const unusablePassword = await bcrypt.hash(
           crypto.randomBytes(32).toString("hex"),
           10
@@ -748,10 +827,10 @@ app.delete("/addresses/:id", authenticationToken, async (req, res) => {
 /* ---------- editing the profile ---------- */
 
 const GENDERS = ["male", "female", "prefer_not_to_say"];
-const USERNAME_PATTERN = /^[A-Za-z0-9_.]{3,30}$/;
 
-// checks the editable details; returns [error, clean values]
-const readProfile = (body = {}) => {
+// checks the editable details; returns [error, clean values]. A username that
+// isn't changing is kept as it is, even if it was made before today's rules
+const readProfile = (body = {}, currentUsername) => {
   const text = (value) => (typeof value === "string" ? value.trim() : "");
   const firstname = text(body.firstname);
   const lastname = text(body.lastname);
@@ -761,11 +840,9 @@ const readProfile = (body = {}) => {
     return ["Enter a first name of up to 50 characters"];
   }
   if (lastname.length > 50) return ["Last name can be up to 50 characters"];
-  if (!USERNAME_PATTERN.test(username)) {
-    return [
-      "Username needs 3 to 30 letters, numbers, dots or underscores, with no spaces",
-    ];
-  }
+  const usernameProblem =
+    username === currentUsername ? null : getUsernameProblem(username);
+  if (usernameProblem) return [usernameProblem];
   if (!GENDERS.includes(gender)) return ["Choose a gender option"];
   return [null, { firstname, lastname, username, gender }];
 };
@@ -773,7 +850,7 @@ const readProfile = (body = {}) => {
 //update name, username and gender; the email can't be changed here
 app.put("/profile", authenticationToken, async (req, res) => {
   const { username } = req;
-  const [error, values] = readProfile(req.body);
+  const [error, values] = readProfile(req.body, username);
   if (error) {
     res.status(400);
     res.send(error);
@@ -787,8 +864,9 @@ app.put("/profile", authenticationToken, async (req, res) => {
         [values.username, username]
       );
       if (taken) {
-        res.status(400);
-        res.send("That username is taken. Try another one.");
+        //409 tells the page to show free usernames
+        res.status(409);
+        res.send("That username is taken");
         return;
       }
     }
